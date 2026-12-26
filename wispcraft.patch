@@ -1,0 +1,490 @@
+diff --git a/src/connection/fakewebsocket.ts b/src/connection/fakewebsocket.ts
+index 2b16c7c..45af701 100644
+--- a/src/connection/fakewebsocket.ts
++++ b/src/connection/fakewebsocket.ts
+@@ -414,7 +414,7 @@ export function makeFakeWebSocket(): typeof WebSocket {
+ 			} else if (isCustomProtocol && url.hostname == "settings") {
+ 				return new SettingsWS();
+ 			} else {
+-				return new AutoWS(uri, protos);
++				return new NativeWebSocket(uri, protos);
+ 			}
+ 		},
+ 	});
+diff --git a/src/connection/framer.ts b/src/connection/framer.ts
+index cf4b41a..9ba9be9 100644
+--- a/src/connection/framer.ts
++++ b/src/connection/framer.ts
+@@ -103,6 +103,7 @@ export function lengthTransformer(): TransformStream<Buffer> {
+ }
+ 
+ export class Decompressor {
++	login = true;
+ 	compressionThresh: number = -1;
+ 	transform: TransformStream<Buffer>;
+ 
+@@ -112,6 +113,11 @@ export class Decompressor {
+ 			async transform(chunk, controller) {
+ 				const start = performance.now();
+ 				if (self.compressionThresh === -1) {
++					const peek = new Buffer(chunk.inner);
++					const id = peek.readVarInt();
++					if (self.login && id === 2) self.login = false;
++					if (self.login && id === 3)
++						self.compressionThresh = peek.readVarInt()!;
+ 					controller.enqueue(chunk);
+ 					return;
+ 				}
+@@ -175,3 +181,49 @@ export function eagerlyPoll<T>(
+ 		new CountQueuingStrategy({ highWaterMark: buffer })
+ 	);
+ }
++
++export class Sender {
++	private queue: { packet: Buffer; done: () => void }[] = [];
++	private busy = false;
++
++	constructor(
++		private out: WritableStreamDefaultWriter<Uint8Array>,
++		private encode: (packet: Buffer) => Promise<Buffer>
++	) {}
++
++	write(packet: Buffer): Promise<void> {
++		return new Promise((done) => {
++			this.queue.push({ packet, done });
++			if (!this.busy) this.pump();
++		});
++	}
++
++	private async pump() {
++		this.busy = true;
++		try {
++			while (this.queue.length) {
++				const batch = this.queue.splice(0);
++				const parts: Uint8Array[] = [];
++				let length = 0;
++				for (const { packet } of batch) {
++					const { inner } = await this.encode(packet);
++					parts.push(inner);
++					length += inner.length;
++				}
++				const data = new Uint8Array(length);
++				let at = 0;
++				for (const part of parts) {
++					data.set(part, at);
++					at += part.length;
++				}
++				const sent = this.out.write(data);
++				for (const { done } of batch) done();
++				await sent;
++			}
++		} catch (err) {
++			console.error(err);
++			this.queue = [];
++		}
++		this.busy = false;
++	}
++}
+diff --git a/src/connection/index.ts b/src/connection/index.ts
+index b8e8885..a69b9bb 100644
+--- a/src/connection/index.ts
++++ b/src/connection/index.ts
+@@ -4,12 +4,11 @@ import { epoxyFetch } from "./epoxy";
+ import { Buffer } from "../buffer";
+ import {
+ 	bufferTransformer,
+-	bufferWriter,
+ 	BytesReader,
+ 	BytesWriter,
+ 	eagerlyPoll,
+ 	lengthTransformer,
+-	writeTransform,
++	Sender,
+ } from "./framer";
+ import type { AuthStore } from "..";
+ 
+@@ -53,7 +52,6 @@ export class Connection {
+ 	url: URL;
+ 
+ 	impl?: EaglerProxy;
+-	rawEpoxy?: BytesWriter;
+ 
+ 	constructor(
+ 		uri: string,
+@@ -95,21 +93,19 @@ export class Connection {
+ 			connectUrl ? connectUrl.host : this.url.host
+ 		);
+ 		connectcallback();
+-		const writer = bufferWriter(conn.write.getWriter());
+-		this.rawEpoxy = writer.getWriter();
+-
+ 		const impl = new EaglerProxy(
+ 			this.processOut,
+-			writeTransform(this.rawEpoxy, async (p: Buffer) => {
++			new Sender(conn.write.getWriter(), async (p: Buffer) => {
+ 				const pk = await impl.compressor.transform(p);
+ 				let b = Buffer.new();
+ 				b.writeVarInt(pk.length);
+ 				b.extend(pk);
+ 				return impl.encryptor.transform(b);
+-			}).getWriter(),
++			}),
+ 			this.url.hostname,
+ 			this.url.port ? parseInt(this.url.port) : 25565,
+-			this.authStore
++			this.authStore,
++			connectUrl ? connectUrl.host : this.url.host
+ 		);
+ 
+ 		// epoxy -> process -> (hopefully) eagler task
+@@ -128,7 +124,10 @@ export class Connection {
+ 
+ 			while (true) {
+ 				const { done, value } = await reader.read();
+-				if (done || !value) return;
++				if (done || !value) {
++					impl.translator?.close();
++					return;
++				}
+ 
+ 				await impl.epoxyRead(value);
+ 				backlog--;
+diff --git a/src/index.ts b/src/index.ts
+index daec2a3..727677f 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -82,6 +82,7 @@ if (localStorage["wispcraft_accounts"]) {
+ 	}
+ }
+ 
++export { setProtocol } from "./via";
+ export const showSettingsUI = showUI;
+ export const getAuthCode = startDeviceCodeAuth;
+ 
+diff --git a/src/proxy.ts b/src/proxy.ts
+index 1443e6a..5444bc9 100644
+--- a/src/proxy.ts
++++ b/src/proxy.ts
+@@ -1,7 +1,7 @@
+ import { VERSION } from "./consts";
+ import { type AuthStore } from ".";
+ import { Buffer } from "./buffer";
+-import { BytesWriter, Compressor, Decompressor } from "./connection/framer";
++import { BytesWriter, Compressor, Decompressor, Sender } from "./connection/framer";
+ import {
+ 	bytesToUuid,
+ 	Decryptor,
+@@ -15,6 +15,9 @@ import {
+ import { handleSkinCape } from "./skins";
+ import "./auth";
+ import { joinServer } from "./auth";
++import { serverProtocol, Translator } from "./via";
++
++const NEWEST = 777;
+ 
+ enum State {
+ 	Handshaking = 0x00,
+@@ -69,6 +72,7 @@ enum Clientbound {
+ 	LoginSuccess = 0x02,
+ 	SetCompression = 0x03,
+ 	/* ==PLAY== */
++	DisconnectPlay = 0x40,
+ 	SetCompressionPlay = 0x46,
+ 	PluginMessage = -0x00,
+ }
+@@ -186,7 +190,11 @@ export class EaglerProxy {
+ 
+ 	state: State = State.Handshaking;
+ 
+-	net: BytesWriter;
++	net: { write(packet: Buffer): Promise<void> };
++	raw: Sender;
++	translator?: Translator;
++	incoming: Buffer[] = [];
++	kicked = false;
+ 	eagler: WritableStreamDefaultWriter<Buffer | string>;
+ 
+ 	offlineUsername: string = "";
+@@ -197,15 +205,74 @@ export class EaglerProxy {
+ 
+ 	constructor(
+ 		eaglerOut: BytesWriter,
+-		epoxyOut: BytesWriter,
++		epoxyOut: Sender,
+ 		public serverAddress: string,
+ 		public serverPort: number,
+-		public authStore: AuthStore
++		public authStore: AuthStore,
++		public target: string
+ 	) {
+ 		this.net = epoxyOut;
++		this.raw = epoxyOut;
+ 		this.eagler = eaglerOut;
+ 	}
+ 
++	async translate() {
++		const protocol = await serverProtocol(
++			this.target,
++			this.serverAddress,
++			this.serverPort
++		);
++		if (protocol <= this.protocol) return;
++		if (protocol > NEWEST) throw new Error("too new");
++		let sent: Promise<void> = Promise.resolve();
++		const translator = await Translator.open(
++			protocol,
++			(p) => this.incoming.push(p),
++			(p) => {
++				sent = this.raw.write(p);
++			},
++			() => this.eagler.close().catch(() => {})
++		);
++		this.translator = translator;
++		this.net = {
++			write: (p: Buffer) => {
++				translator.fromGame(p);
++				return sent;
++			},
++		};
++	}
++
++	setCompression(threshold: number) {
++		this.decompressor.compressionThresh = threshold;
++		this.compressor.compressionThresh = threshold;
++	}
++
++	async flush() {
++		while (this.incoming.length) {
++			const packet = this.incoming.shift()!;
++			if (this.kicked) continue;
++			if (
++				this.state == State.Play &&
++				packet.readVarInt(false) == Clientbound.DisconnectPlay
++			)
++				this.kicked = true;
++			await this.handle(packet);
++		}
++	}
++
++	async epoxyRead(packet: Buffer) {
++		if (!this.translator) return this.handle(packet);
++		if (this.state == State.Login) {
++			const peek = new Buffer(packet.inner);
++			if (peek.readVarInt() == Clientbound.SetCompression) {
++				this.setCompression(peek.readVarInt()!);
++				return;
++			}
++		}
++		this.translator.fromServer(new Buffer(packet.inner));
++		await this.flush();
++	}
++
+ 	// consumes packets from eagler, sends them to the upstream server
+ 	async eaglerRead(packet: Buffer) {
+ 		packet = new Buffer(packet.inner); // proto bug
+@@ -244,7 +311,10 @@ export class EaglerProxy {
+ 						if (this.authStore.user) {
+ 							fakelogin.writeString(this.authStore.user.name);
+ 							fakelogin.writeBytes(
+-								this.authStore.user.id.split("").map((x) => parseInt(x))
++								this.authStore.user.id
++									.replace(/-/g, "")
++									.match(/../g)!
++									.map((x) => parseInt(x, 16))
+ 							);
+ 						} else {
+ 							fakelogin.writeString(this.offlineUsername);
+@@ -256,6 +326,19 @@ export class EaglerProxy {
+ 						// this says finish login but it only finishes the handshake stage since eagler
+ 						// now send the real login packets
+ 						this.state = State.Login;
++						try {
++							await this.translate();
++						} catch (err) {
++							console.error(err);
++							this.eagler.write(
++								createEagKick(
++									(err as Error)?.message == "too new"
++										? "This server is too new, Reflex can join up to 26.3"
++										: "Couldn't translate this server's version"
++								)
++							);
++							return;
++						}
+ 
+ 						let handshake = new Packet(Serverbound.Handshake);
+ 						handshake.writeVarInt(this.protocol);
+@@ -319,7 +402,7 @@ export class EaglerProxy {
+ 	}
+ 
+ 	// consumes packets from the network, sends them to eagler
+-	async epoxyRead(packet: Buffer) {
++	async handle(packet: Buffer) {
+ 		packet = new Buffer(packet.inner); // proto bug
+ 		let pk;
+ 		switch (this.state) {
+diff --git a/src/via.ts b/src/via.ts
+new file mode 100644
+index 0000000..afeba19
+--- /dev/null
++++ b/src/via.ts
+@@ -0,0 +1,159 @@
++import { Buffer } from "./buffer";
++import { connect_tcp } from "./connection/epoxy";
++import {
++	bufferTransformer,
++	bufferWriter,
++	lengthTransformer,
++} from "./connection/framer";
++
++type Session = object;
++type Via = {
++	start(): void;
++	open(
++		protocol: number,
++		toGame: (data: Int8Array) => void,
++		toServer: (data: Int8Array) => void,
++		close: () => void
++	): Session;
++	fromServer(session: Session, data: Int8Array): void;
++	fromGame(session: Session, data: Int8Array): void;
++	close(session: Session): void;
++};
++
++const inline = document.getElementById("via");
++let loading: Promise<Via> | undefined;
++
++let pick = -1;
++
++export function setProtocol(version: number) {
++	pick = version;
++}
++
++async function unpack(element: HTMLElement): Promise<string> {
++	const text = element.textContent!.trim();
++	const letters = element.getAttribute("data-letters");
++	if (!letters) return text;
++	const spots = new Uint8Array(128);
++	for (let i = 0; i < 85; i++) spots[letters.charCodeAt(i)] = i;
++	const bytes = new Uint8Array((text.length / 5) * 4);
++	const view = new DataView(bytes.buffer);
++	for (let i = 0, at = 0; i < text.length; i += 5, at += 4) {
++		let n = 0;
++		for (let j = 0; j < 5; j++) n = n * 85 + spots[text.charCodeAt(i + j)];
++		view.setUint32(at, n);
++	}
++	const packed = bytes.subarray(0, +element.getAttribute("data-length")!);
++	const stream = new Blob([packed])
++		.stream()
++		.pipeThrough(new DecompressionStream("deflate"));
++	return new Response(stream).text();
++}
++
++async function load(): Promise<Via> {
++	const source = inline
++		? await unpack(inline)
++		: await (await fetch("via.js")).text();
++	const exports = {} as Via;
++	new Function("exports", "define", source)(exports, undefined);
++	exports.start();
++	return exports;
++}
++
++export function loadVia(): Promise<Via> {
++	loading ??= load();
++	return loading;
++}
++
++const signed = (b: Buffer) =>
++	new Int8Array(b.inner.buffer, b.inner.byteOffset, b.inner.length);
++const unsigned = (b: Int8Array) =>
++	new Buffer(new Uint8Array(b.buffer, b.byteOffset, b.length).slice());
++
++export class Translator {
++	private constructor(
++		private via: Via,
++		private session: Session
++	) {}
++
++	static async open(
++		protocol: number,
++		toGame: (packet: Buffer) => void,
++		toServer: (packet: Buffer) => void,
++		close: () => void
++	) {
++		const via = await loadVia();
++		return new Translator(
++			via,
++			via.open(
++				protocol,
++				(p) => toGame(unsigned(p)),
++				(p) => toServer(unsigned(p)),
++				close
++			)
++		);
++	}
++
++	fromServer(packet: Buffer) {
++		try {
++			this.via.fromServer(this.session, signed(packet));
++		} catch (err) {
++			console.error(err);
++		}
++	}
++
++	fromGame(packet: Buffer) {
++		try {
++			this.via.fromGame(this.session, signed(packet));
++		} catch (err) {
++			console.error(err);
++		}
++	}
++
++	close() {
++		this.via.close(this.session);
++	}
++}
++
++export async function serverProtocol(
++	target: string,
++	host: string,
++	port: number
++): Promise<number> {
++	if (pick != -1) return pick;
++	const conn = await connect_tcp(target);
++	const writer = bufferWriter(conn.write.getWriter()).getWriter();
++	const send = (p: Buffer) => {
++		const framed = Buffer.new();
++		framed.writeVarInt(p.length);
++		framed.extend(p);
++		return writer.write(framed);
++	};
++	const handshake = Buffer.new();
++	handshake.writeVarInt(0);
++	handshake.writeVarInt(47);
++	handshake.writeString(host);
++	handshake.writeUShort(port);
++	handshake.writeVarInt(1);
++	await send(handshake);
++	const request = Buffer.new();
++	request.writeVarInt(0);
++	await send(request);
++	const reader = conn.read
++		.pipeThrough(bufferTransformer())
++		.pipeThrough(lengthTransformer())
++		.getReader();
++	const timeout = new Promise<undefined>((r) => setTimeout(r, 5000));
++	try {
++		const result = await Promise.race([reader.read(), timeout]);
++		if (!result?.value) return 47;
++		const packet = new Buffer((result.value as Buffer).inner);
++		packet.readVarInt();
++		const protocol = JSON.parse(packet.readString()).version?.protocol;
++		return typeof protocol == "number" && protocol > 0 ? protocol : 47;
++	} catch {
++		return 47;
++	} finally {
++		reader.cancel().catch(() => {});
++		writer.close().catch(() => {});
++	}
++}

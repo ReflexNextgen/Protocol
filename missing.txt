@@ -1,0 +1,13 @@
+java/io/ByteArrayOutputStream.writeBytes([B)V
+java/io/File.toPath()Ljava/nio/file/Path;
+java/lang/Class.getGenericInterfaces()[Ljava/lang/reflect/Type;
+java/lang/Class.getGenericSuperclass()Ljava/lang/reflect/Type;
+java/lang/Class.isAnonymousClass()Z
+java/lang/invoke/MethodHandles$Lookup.unreflect(Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;
+java/lang/invoke/MethodHandles.byteBufferViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;
+java/lang/invoke/MethodHandles.lookup()Ljava/lang/invoke/MethodHandles$Lookup;
+java/net/URL.openConnection()Ljava/net/URLConnection;
+java/net/URL.openStream()Ljava/io/InputStream;
+java/util/Arrays.compare([BII[BII)I
+java/util/concurrent/ConcurrentHashMap.newKeySet()Lreflex/jdk/x/java_util_concurrent_ConcurrentHashMap$KeySetView;
+java/util/stream/StreamSupport.intStream(Ljava/util/Spliterator$OfInt;Z)Ljava/util/stream/IntStream;
