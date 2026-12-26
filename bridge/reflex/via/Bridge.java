@@ -20,6 +20,7 @@ import com.viaversion.viaversion.configuration.AbstractViaConfig;
 import com.viaversion.viaversion.libs.fastutil.objects.ObjectLinkedOpenHashSet;
 import com.viaversion.viaversion.libs.gson.JsonObject;
 import com.viaversion.viaversion.protocol.ProtocolManagerImpl;
+import com.viaversion.viaversion.protocols.v26_3to26_4.provider.ConnectionOptionsProvider;
 import io.netty.buffer.ByteBuf;
 import java.io.File;
 import java.util.HashMap;
@@ -56,7 +57,11 @@ public final class Bridge {
 
     public static boolean ready() {
         ProtocolManagerImpl protocols = (ProtocolManagerImpl) Via.getManager().getProtocolManager();
-        return protocols.hasLoadedMappings() || protocols.checkForMappingCompletion(true);
+        if (!protocols.hasLoadedMappings() && !protocols.checkForMappingCompletion(true)) {
+            return false;
+        }
+        Via.getManager().getProviders().use(ConnectionOptionsProvider.class, new Options());
+        return true;
     }
 
     static final class Target implements StorableObject {

@@ -12,6 +12,11 @@ public final class Main {
     }
 
     @JSFunctor
+    public interface Compress extends JSObject {
+        void set(boolean inbound, int threshold);
+    }
+
+    @JSFunctor
     public interface Close extends JSObject {
         void close();
     }
@@ -28,7 +33,7 @@ public final class Main {
     }
 
     @JSExport
-    public static Session open(int serverProtocol, Sink toGame, Sink toServer, Close close) {
+    public static Session open(int serverProtocol, Sink toGame, Sink toServer, Close close, Compress compress) {
         return new Session(serverProtocol, new Session.Out() {
             public void toGame(byte[] packet) {
                 toGame.put(Int8Array.copyFromJavaArray(packet));
@@ -36,6 +41,10 @@ public final class Main {
 
             public void toServer(byte[] packet) {
                 toServer.put(Int8Array.copyFromJavaArray(packet));
+            }
+
+            public void compress(boolean inbound, int threshold) {
+                compress.set(inbound, threshold);
             }
 
             public void close() {

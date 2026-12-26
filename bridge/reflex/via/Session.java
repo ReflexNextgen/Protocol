@@ -15,6 +15,8 @@ public final class Session {
 
         void toServer(byte[] packet);
 
+        void compress(boolean inbound, int threshold);
+
         void close();
     }
 
@@ -91,9 +93,13 @@ public final class Session {
         return bytes;
     }
 
-    private final class User extends UserConnectionImpl {
+    final class User extends UserConnectionImpl {
         User() {
             super(channel, true);
+        }
+
+        void compress(boolean inbound, int threshold) {
+            out.compress(inbound, threshold);
         }
 
         @Override
